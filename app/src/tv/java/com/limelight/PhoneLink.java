@@ -203,6 +203,7 @@ public class PhoneLink {
                         + ",\"version\":" + PROTOCOL_VERSION
                         + ",\"id\":" + quote(tvId())
                         + ",\"identityKey\":" + quote(identityKey())
+                        + ",\"identityKeyPq\":" + quote(identityKeyPq())
                         + ",\"paired\":" + pairedNow(pc) + "}");
             } else if ("GET".equals(method) && path.startsWith("/status")) {
                 send(s, 200, "{\"state\":" + quote(playState) + ",\"error\":" + quote(playError == null ? "" : playError)
@@ -224,9 +225,12 @@ public class PhoneLink {
                 PhoneGamepad.setDirect("direct".equals(field(json, "pad")) && field(json, "ps5host") == null && field(json, "xboxId") == null);
                 PhoneGamepad.setPhoneHost(phoneIp);
                 PhoneGamepad.setPadKey(field(json, "padKey"));   // key to authorize with the phone's pad server
-                // A device with no PC pairing sent its identity: use it for this session only.
-                String identity = field(json, "identity");
-                if (identity != null && !identity.isEmpty() && !acceptIdentity(identity)) {
+                // A device with no PC pairing sent its identity: use it for this session only. "identity2" is the
+                // hybrid post-quantum format, sent by handhelds that saw our ML-KEM key; "identity" is the X25519 one.
+                String identity = field(json, "identity2");
+                boolean hybrid = identity != null && !identity.isEmpty();
+                if (!hybrid) identity = field(json, "identity");
+                if (identity != null && !identity.isEmpty() && !acceptIdentity(identity, hybrid)) {
                     send(s, 400, "{\"error\":\"identity not accepted\"}");
                     s.close();
                     return;
@@ -352,11 +356,13 @@ public class PhoneLink {
     private static volatile String sessionPcUuid;
 
     /** Opens an identity sent by another MoonCast device: saved as session files, and its PC added for this session. */
-    private boolean acceptIdentity(String blob) {
+    private boolean acceptIdentity(String blob, boolean hybrid) {
         try {
-            identityKey();   // makes this run's receiver key if it isn't there yet
-            org.json.JSONObject j = com.limelight.identity.IdentityTransfer.openIdentity(
-                    identityKeys.getPrivate(), com.limelight.identity.IdentityTransfer.rawPublic(identityKeys.getPublic()), blob);
+            identityKey();   // makes this run's receiver keys if they aren't there yet
+            byte[] raw = com.limelight.identity.IdentityTransfer.rawPublic(identityKeys.getPublic());
+            org.json.JSONObject j = hybrid
+                    ? com.limelight.identity.IdentityTransfer.openIdentityHybrid(identityKeys.getPrivate(), raw, identityPqKeys, blob)
+                    : com.limelight.identity.IdentityTransfer.openIdentity(identityKeys.getPrivate(), raw, blob);
             java.io.File dir = ctx.getFilesDir();
             writeFile(new java.io.File(dir, "session-client.crt"), android.util.Base64.decode(j.getString("cert"), android.util.Base64.DEFAULT));
             writeFile(new java.io.File(dir, "session-client.key"), android.util.Base64.decode(j.getString("key"), android.util.Base64.DEFAULT));
@@ -504,14 +510,25 @@ public class PhoneLink {
     /** This TV's public key for identity transfer (raw X25519, base64). Made once per run; the private half never leaves. */
     private static java.security.KeyPair identityKeys;
 
+    /** This TV's ML-KEM-768 key for the hybrid identity format, made with the X25519 one; the private half never leaves. */
+    private static org.bouncycastle.crypto.AsymmetricCipherKeyPair identityPqKeys;
+
     private synchronized String identityKey() {
         try {
             if (identityKeys == null) identityKeys = com.limelight.identity.IdentityTransfer.newReceiverKeys();
+            if (identityPqKeys == null) identityPqKeys = com.limelight.identity.IdentityTransfer.newPqReceiverKeys();
             return android.util.Base64.encodeToString(
                     com.limelight.identity.IdentityTransfer.rawPublic(identityKeys.getPublic()), android.util.Base64.NO_WRAP);
         } catch (Exception e) {
             return "";
         }
+    }
+
+    /** This TV's public ML-KEM-768 key (base64), published as identityKeyPq. Empty if it couldn't be made. */
+    private synchronized String identityKeyPq() {
+        identityKey();
+        return identityPqKeys == null ? "" : android.util.Base64.encodeToString(
+                com.limelight.identity.IdentityTransfer.pqPublic(identityPqKeys), android.util.Base64.NO_WRAP);
     }
 
     private String tvId() {

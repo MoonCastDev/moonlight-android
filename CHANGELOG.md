@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+**Security**
+- **Post-quantum identity transfer (test293).** When a handheld sends its PC pairing to a MoonCast TV, it now seals it with X25519 and ML-KEM-768 together (hybrid) if the TV supports it. A recording of that LAN traffic can no longer be opened later by a quantum computer, and the seal is still as strong as before if ML-KEM is ever broken. Older TVs and handhelds keep using the X25519 format, so mixed versions still work.
+
 ## 1.0-beta6 (2026-11-06)
 Beta 6: everything since beta 5, as tested up to test292 (release-signed, version code 996).
 

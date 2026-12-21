@@ -29,15 +29,16 @@ object TvFinder {
     private const val HERE_MS = 150_000L
 
     class Tv(val id: String, val ip: String, val name: String, val pc: String, val xbox: Boolean, val version: Int, val seen: Long,
-             val identityKey: String = "", val paired: Boolean = true) {
+             val identityKey: String = "", val paired: Boolean = true, val identityKeyPq: String = "") {
         /** /play takes an Xbox (MoonCast TV from this release on). */
         val canXbox get() = version >= 2
         fun json(): JSONObject = JSONObject().put("id", id).put("ip", ip).put("name", name).put("pc", pc)
                 .put("xbox", xbox).put("version", version).put("seen", seen).put("identityKey", identityKey).put("paired", paired)
+                .put("identityKeyPq", identityKeyPq)
         companion object {
             fun of(j: JSONObject) = Tv(j.optString("id"), j.optString("ip"), j.optString("name", "MoonCast TV"),
                     j.optString("pc"), j.optBoolean("xbox"), j.optInt("version", 1), j.optLong("seen"),
-                    j.optString("identityKey"), j.optBoolean("paired", true))
+                    j.optString("identityKey"), j.optBoolean("paired", true), j.optString("identityKeyPq"))
         }
     }
 
@@ -159,7 +160,7 @@ object TvFinder {
             val id = j.optString("id").ifEmpty { "ip:$ip" }   // TVs from before the "id" field: known by address
             Tv(id, ip, j.optString("name", "MoonCast TV").ifBlank { "MoonCast TV" }, j.optString("pc"), j.optBoolean("xbox"),
                     j.optInt("version", 1), System.currentTimeMillis(),
-                    j.optString("identityKey"), j.optBoolean("paired", true))
+                    j.optString("identityKey"), j.optBoolean("paired", true), j.optString("identityKeyPq"))
         } catch (e: Exception) { null } finally { c?.disconnect() }
     }
 }
