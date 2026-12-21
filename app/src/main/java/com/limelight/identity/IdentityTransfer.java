@@ -7,6 +7,15 @@ import com.limelight.nvstream.http.ComputerDetails;
 
 import org.json.JSONObject;
 
+import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
+import org.bouncycastle.crypto.SecretWithEncapsulation;
+import org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator;
+import org.bouncycastle.crypto.kems.MLKEMExtractor;
+import org.bouncycastle.crypto.kems.MLKEMGenerator;
+import org.bouncycastle.crypto.params.MLKEMKeyGenerationParameters;
+import org.bouncycastle.crypto.params.MLKEMParameters;
+import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters;
+import org.bouncycastle.crypto.params.MLKEMPublicKeyParameters;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 
 import java.io.File;
@@ -35,10 +44,17 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * Wire format of an encrypted blob: ephemeral X25519 public key (32) | GCM nonce (12) | AES-256-GCM ciphertext.
  * The key is HKDF-SHA256 over the X25519 shared secret, salted with both public keys.
+ *
+ * Hybrid (v2, sent as "identity2" when the receiver also publishes an ML-KEM-768 key): ephemeral X25519 public key (32) |
+ * ML-KEM-768 ciphertext (1088) | GCM nonce (12) | AES-256-GCM ciphertext. The key is HKDF-SHA256 over both shared
+ * secrets and the ML-KEM ciphertext, so recorded traffic stays sealed even if X25519 is later broken by a quantum
+ * computer, and stays as strong as v1 if ML-KEM is ever broken.
  */
 public final class IdentityTransfer {
     private static final Provider BC = new BouncyCastleProvider();
     private static final String INFO = "mooncast-identity-v1";
+    private static final String INFO_V2 = "mooncast-identity-v2";
+    private static final int KEM_CT = 1088;   // ML-KEM-768 ciphertext
     private static final int RAW_PUB = 32;
     private static final int NONCE = 12;
     private static final int TAG_BITS = 128;
@@ -90,12 +106,69 @@ public final class IdentityTransfer {
         return cipher.doFinal(ct);
     }
 
+    /** A new ML-KEM-768 key pair for a receiver; published next to the X25519 key so senders can use the hybrid format. */
+    public static AsymmetricCipherKeyPair newPqReceiverKeys() {
+        MLKEMKeyPairGenerator gen = new MLKEMKeyPairGenerator();
+        gen.init(new MLKEMKeyGenerationParameters(new SecureRandom(), MLKEMParameters.ml_kem_768));
+        return gen.generateKeyPair();
+    }
+
+    /** The ML-KEM-768 encapsulation key (1184 bytes), as published to senders. */
+    public static byte[] pqPublic(AsymmetricCipherKeyPair keys) {
+        return ((MLKEMPublicKeyParameters) keys.getPublic()).getEncoded();
+    }
+
+    /** Like [encrypt], but also encapsulates to the receiver's ML-KEM-768 key ([receiverPqPub]); see the class comment. */
+    public static byte[] encryptHybrid(byte[] receiverRawPub, byte[] receiverPqPub, byte[] plaintext) throws GeneralSecurityException {
+        KeyPair eph = newReceiverKeys();
+        byte[] ephRaw = rawPublic(eph.getPublic());
+        SecretWithEncapsulation kem = new MLKEMGenerator(new SecureRandom())
+                .generateEncapsulated(new MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, receiverPqPub));
+        byte[] kemCt = kem.getEncapsulation();
+        byte[] key = deriveKey(hybridSecret(sharedSecret(eph.getPrivate(), receiverRawPub), kem.getSecret(), kemCt),
+                ephRaw, receiverRawPub, INFO_V2);
+
+        byte[] nonce = new byte[NONCE];
+        new SecureRandom().nextBytes(nonce);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_BITS, nonce));
+        cipher.updateAAD(INFO_V2.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        byte[] ct = cipher.doFinal(plaintext);
+
+        return ByteBuffer.allocate(RAW_PUB + KEM_CT + NONCE + ct.length).put(ephRaw).put(kemCt).put(nonce).put(ct).array();
+    }
+
+    /** Decrypts a blob made by [encryptHybrid] for this receiver. Throws if it was tampered with or meant for someone else. */
+    public static byte[] decryptHybrid(PrivateKey receiverPriv, byte[] receiverRawPub, AsymmetricCipherKeyPair receiverPq, byte[] blob)
+            throws GeneralSecurityException {
+        if (blob.length < RAW_PUB + KEM_CT + NONCE + TAG_BITS / 8) throw new GeneralSecurityException("short blob");
+        byte[] ephRaw = Arrays.copyOfRange(blob, 0, RAW_PUB);
+        byte[] kemCt = Arrays.copyOfRange(blob, RAW_PUB, RAW_PUB + KEM_CT);
+        byte[] nonce = Arrays.copyOfRange(blob, RAW_PUB + KEM_CT, RAW_PUB + KEM_CT + NONCE);
+        byte[] ct = Arrays.copyOfRange(blob, RAW_PUB + KEM_CT + NONCE, blob.length);
+        byte[] kemSecret = new MLKEMExtractor((MLKEMPrivateKeyParameters) receiverPq.getPrivate()).extractSecret(kemCt);
+        byte[] key = deriveKey(hybridSecret(sharedSecret(receiverPriv, ephRaw), kemSecret, kemCt), ephRaw, receiverRawPub, INFO_V2);
+
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_BITS, nonce));
+        cipher.updateAAD(INFO_V2.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return cipher.doFinal(ct);
+    }
+
     /**
      * This device's Sunshine client identity and one PC's details, sealed for a receiver. [receiverKeyB64] is the
      * receiver's published key. Returns base64 of the encrypted blob, or null if this device has no identity or the PC
      * has no certificate yet (it has never paired).
      */
     public static String sealIdentity(Context ctx, String receiverKeyB64, ComputerDetails pc) {
+        return sealIdentity(ctx, receiverKeyB64, null, pc);
+    }
+
+    /**
+     * Same, using the hybrid format when [receiverPqKeyB64] (the receiver's published ML-KEM key) is not empty; the
+     * caller then sends it as "identity2" instead of "identity".
+     */
+    public static String sealIdentity(Context ctx, String receiverKeyB64, String receiverPqKeyB64, ComputerDetails pc) {
         try {
             byte[] cert = readFile(new File(ctx.getFilesDir(), "client.crt"));
             byte[] key = readFile(new File(ctx.getFilesDir(), "client.key"));
@@ -108,8 +181,12 @@ public final class IdentityTransfer {
                     .put("uuid", pc.uuid).put("name", pc.name)
                     .put("address", addr.address).put("port", addr.port)
                     .put("serverCert", Base64.encodeToString(pc.serverCert.getEncoded(), Base64.NO_WRAP));
+            byte[] plain = j.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             byte[] recvRaw = Base64.decode(receiverKeyB64, Base64.DEFAULT);
-            return Base64.encodeToString(encrypt(recvRaw, j.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)), Base64.NO_WRAP);
+            byte[] blob = receiverPqKeyB64 == null || receiverPqKeyB64.isEmpty()
+                    ? encrypt(recvRaw, plain)
+                    : encryptHybrid(recvRaw, Base64.decode(receiverPqKeyB64, Base64.DEFAULT), plain);
+            return Base64.encodeToString(blob, Base64.NO_WRAP);
         } catch (Exception e) {
             return null;
         }
@@ -118,6 +195,13 @@ public final class IdentityTransfer {
     /** Opens a blob from [sealIdentity] on the receiver. Returns the JSON: cert, key, uuid, name, address, port, serverCert. */
     public static JSONObject openIdentity(PrivateKey receiverPriv, byte[] receiverRawPub, String blobB64) throws Exception {
         byte[] plain = decrypt(receiverPriv, receiverRawPub, Base64.decode(blobB64, Base64.DEFAULT));
+        return new JSONObject(new String(plain, java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /** Opens a hybrid blob ("identity2") from [sealIdentity]. Returns the same JSON as [openIdentity]. */
+    public static JSONObject openIdentityHybrid(PrivateKey receiverPriv, byte[] receiverRawPub, AsymmetricCipherKeyPair receiverPq,
+                                                String blobB64) throws Exception {
+        byte[] plain = decryptHybrid(receiverPriv, receiverRawPub, receiverPq, Base64.decode(blobB64, Base64.DEFAULT));
         return new JSONObject(new String(plain, java.nio.charset.StandardCharsets.UTF_8));
     }
 
@@ -169,14 +253,24 @@ public final class IdentityTransfer {
                 .generatePublic(new java.security.spec.X509EncodedKeySpec(spki.toByteArray()));
     }
 
-    /** HKDF-SHA256 (RFC 5869), salted with both public keys so the key is bound to this exchange. */
+    /** Hybrid input key material: X25519 secret | ML-KEM secret | ML-KEM ciphertext (binds the key to this ciphertext). */
+    private static byte[] hybridSecret(byte[] x25519Secret, byte[] kemSecret, byte[] kemCt) {
+        return ByteBuffer.allocate(x25519Secret.length + kemSecret.length + kemCt.length)
+                .put(x25519Secret).put(kemSecret).put(kemCt).array();
+    }
+
     private static byte[] deriveKey(byte[] shared, byte[] ephRaw, byte[] recvRaw) throws GeneralSecurityException {
+        return deriveKey(shared, ephRaw, recvRaw, INFO);
+    }
+
+    /** HKDF-SHA256 (RFC 5869), salted with both public keys so the key is bound to this exchange. */
+    private static byte[] deriveKey(byte[] shared, byte[] ephRaw, byte[] recvRaw, String info) throws GeneralSecurityException {
         byte[] salt = ByteBuffer.allocate(RAW_PUB * 2).put(ephRaw).put(recvRaw).array();
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(salt, "HmacSHA256"));
         byte[] prk = mac.doFinal(shared);
         mac.init(new SecretKeySpec(prk, "HmacSHA256"));
-        mac.update(INFO.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        mac.update(info.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         mac.update((byte) 1);
         return Arrays.copyOf(mac.doFinal(), 32);
     }

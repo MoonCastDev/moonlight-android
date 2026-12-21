@@ -48,7 +48,10 @@ object TvSender : MoveToTv.Handler {
                 if (!live.paired && live.identityKey.isNotEmpty()) {
                     val pc = com.limelight.computers.ComputerDatabaseManager(ctx).let { db ->
                         try { db.getComputerByUUID(t.pcUuid ?: "") } finally { db.close() } }
-                    com.limelight.identity.IdentityTransfer.sealIdentity(ctx, live.identityKey, pc)?.let { j.put("identity", it) }
+                    // hybrid post-quantum format when the TV publishes an ML-KEM key (newer TVs); X25519 otherwise
+                    val pq = live.identityKeyPq
+                    com.limelight.identity.IdentityTransfer.sealIdentity(ctx, live.identityKey, pq, pc)
+                            ?.let { j.put(if (pq.isNotEmpty()) "identity2" else "identity", it) }
                 }
             }
             "ps" -> {
